@@ -83,6 +83,17 @@ def tags_from_file(file: FileMetaData) -> list[str]:
 
     # we need to go to list here since we need the ordering of this in keeping track of scores.
     return list(tags)
+    
+def service_key_by_name(hydrus_client: Client, name: str) -> str:
+    """Return the service key with the given name."""
+    services_v2: list[dict[str, T.Any]] = hydrus_client.get_services()["services_v2"]
+    for service in services_v2:
+        if service["name"] == name:
+            return service["service_key"]
+
+    raise AssertionError(f"no service named {name!r}")
+
+
 
 
 class RatingSystem:
@@ -342,6 +353,117 @@ class Window(QtWidgets.QWidget):
     def prepare_to_quit(self):
         print("Saving results to file...")
         self.rating_system.write_results_to_file()
+        
+        
+class ProjectWindow(QtWidgets.QWidget):
+    def __init__(self, client, file_ids):
+        super().__init__()
+
+        # these are set up in Window#perform_comparison_for_pair
+        self.file_metadata: FileMetaData = {}
+        self.right_file_metadata: FileMetaData = {}
+
+        self.client = client
+        self.file_ids = file_ids
+        self.project = [{ "label": "solo", "tags": ["solo"], "func": self.on_button_click_0 }, { "label": "duo", "tags": ["duo"], "func": self.on_button_click_1  }]
+        
+        self.used_files: set[tuple[int]] = set()
+
+        self.go_back_image_pairs_stack: list[Tuple[int, int]] = []
+        self.comparisons = 0
+
+        self.set_window_title_based_on_comparison_count()
+        self.setLayout(QtWidgets.QHBoxLayout())
+
+        self.leftImageLabel = QtWidgets.QLabel("image")
+        self.buttons = []
+
+        self.layout().addWidget(self.leftImageLabel)
+
+        for label in [self.leftImageLabel]:
+            label.setMinimumWidth(500)
+            label.setMinimumHeight(500)
+            
+        button_id = 0
+        for button in self.project:
+            self.buttons.append(QtWidgets.QPushButton(button["label"]))
+            self.buttons[button_id].clicked.connect(button["func"])
+            self.layout().addWidget(self.buttons[button_id])
+            button_id = button_id + 1
+            
+        self.show_image(self.get_file)
+        
+    def button_click(self, idx):
+        tag_key = service_key_by_name(self.client, "my tags")
+        print(idx)
+        print(self.project[idx]["tags"])
+        self.client.add_tags(file_ids=self.file_ids, service_keys_to_tags={tag_key: self.project[idx]["tags"]})
+        
+    def on_button_click_0(self):
+        self.button_click(0)
+        
+    def on_button_click_1(self):
+        self.button_click(1)
+
+    def set_window_title_based_on_comparison_count(self):
+        self.setWindowTitle(f"TagRank - Comparisons done this session: {self.comparisons}")
+        
+    def path_from_metadata(self, file_1_metadata: FileMetaData) -> Path:
+        print(file_1_metadata['metadata'])
+        file_id = file_1_metadata['metadata'][0]["file_id"]
+        return self.client.get_file_path(file_id)["path"]
+        
+    def convert_image_ids_to_file_meta_data(self, pairs) -> None | Tuple[FileMetaData]:
+        info = self.client.get_file_metadata(file_ids=pairs)
+        if info is None:
+            print(f"ERROR: Was not able to find the file metadata objects for ids '{pairs}'.")
+            return None
+
+        metadata = info["metadata"]
+        if metadata is None:
+            print(f"ERROR: The metadata object for the file pair '{pairs}' is None! (Maybe this script need to be updated?)")
+            return None
+        if not isinstance(metadata, list):
+            print(f"ERROR: The metadata object for the file pair '{pairs}' is not a list! (Maybe this script needs to be updated?)")
+            print(f"  This is what I did get: {metadata}")
+            return None
+        if len(metadata) != 2:
+            print(f"ERROR: Did not get two metadata objects for the file pairs '{pairs}'.")
+            print(f"  This is what I did get: {metadata}")
+            return None
+
+        # ignore the type here since mypy does not understand that we verified the type above.
+        return metadata  # type: ignore
+        
+    def get_file(self):
+        print(self.file_ids)
+        ids = random.sample(self.file_ids, k=1)
+
+        tries = 0
+        while tuple(ids) in self.used_files:
+            if tries > 20:
+                print("Tried to find a new random file pair 20 times, did not succeed.")
+                return None
+            ids = random.sample(self.file_ids, k=1)
+            tries += 1
+
+        # mypy here does not know that this list of 2 ints turns into a tuple of 2 ints.
+        self.used_files.add(ids[0])  # type: ignore
+        return self.client.get_file_metadata(file_ids=ids)  # type: ignore
+        
+    def show_image(self, file_metadata):
+        if file_metadata is None:
+            print("Was, for any reason, not able to load a pair of files. Shutting down now.")
+            self.exit()
+            return
+        self.file_metadata = self.get_file()
+
+        file_path = self.path_from_metadata(self.file_metadata)
+
+        self.leftImageLabel.setPixmap(
+            QtGui.QPixmap(file_path).scaled(self.leftImageLabel.size(), Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.FastTransformation))
+        
 
 
 def print_could_not_read_comparisons_file_help() -> None:
@@ -580,6 +702,52 @@ system:limit = 500""".strip():
     #       How does this affect the scoring tags?
     #       Will super common tags stay in the middle since they aren't played very often?
     #       Maybe this will happen regardless since they win and loose as commonly.
+    
+def run_for_tag_project(client) -> None:
+    files_path_path = Path("./FILES_PATH")
+    if files_path_path.exists():
+        print("WARNING: The `./FILES_PATH` file is no longer needed. You can remove it.")
+        print(f"         The exact path is: {files_path_path.resolve()}")
+
+    file_query_path = Path("./SEARCH_QUERY")
+    if not file_query_path.exists():
+        file_query_path.write_text("\n".join(DEFAULT_FILE_QUERY))
+        print_search_query_help()
+
+    if file_query_path.read_text().strip() == "":
+        print_empty_query_help_then_exit()
+
+    if file_query_path.read_text().strip() == """
+system:number of tags > 5
+system:filetype = image
+system:limit = 500""".strip():
+        print("You were using the previous default file_query. It has been updated to the following:")
+        print("\n".join(DEFAULT_FILE_QUERY))
+        file_query_path.write_text("\n".join(DEFAULT_FILE_QUERY))
+
+    query = list(filter(lambda s: s != "", file_query_path.read_text().splitlines()))
+
+    relevant_files_ids = client.search_files(query, file_sort_type=hydrus_api.FileSortType.RANDOM)
+    if relevant_files_ids is None or relevant_files_ids["file_ids"] is None or len(relevant_files_ids["file_ids"]) < 2:
+        print_no_relevant_files_then_exit(query)
+
+    app = QtWidgets.QApplication(sys.argv)
+    window: QtWidgets.QWidget = ProjectWindow(client, relevant_files_ids["file_ids"])
+
+    window.show()
+    first_section_result = app.exec()
+    if first_section_result != 0:
+        print("Comparison app closed in error. Not moving on to comparisons.")
+        sys.exit(first_section_result)
+    window.destroy()
+
+    # TODO: Choose files to play against each other. Maybe use some halfway point between high and low win prob?
+    #       Or use files where win prob is ~50% so that we get "new" info
+
+    # TODO: Test between (not) including duplicate tags in the scoring.
+    #       How does this affect the scoring tags?
+    #       Will super common tags stay in the middle since they aren't played very often?
+    #       Maybe this will happen regardless since they win and loose as commonly.
 
 
 def compare_two_teams(left_file: Tuple[int, list[Rating]], right_file:Tuple[int, list[Rating]]) -> int:
@@ -734,11 +902,12 @@ def main(mode: str) -> None:
     elif mode == MODE_CREATE_IMAGE_RANKING:
         run_for_create_image_ranking(client)
     else:
-        print("ERROR: Unknown run mode!")
+        run_for_tag_project(client)
 
 
 MODE_CREATE_IMAGE_RANKING = "create_image_ranking"
 MODE_RANK_TAGS = "rank_tags"
+MODE_TAG_PROJECT = "run_tagproject"
 
 if __name__ == "__main__":
     if sys.argv:
@@ -748,6 +917,8 @@ if __name__ == "__main__":
 
     if "--create_image_ranking" in arguments:
         mode = MODE_CREATE_IMAGE_RANKING
+    elif "--tagproject" in arguments:
+        mode = MODE_TAG_PROJECT
     else:
         mode = MODE_RANK_TAGS
 
